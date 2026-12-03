@@ -88,6 +88,16 @@ function redact(ep) {
   return ep && ep.user ? `${ep.scheme}://***:***@${ep.host}:${ep.port}` : `${ep.scheme}://${ep.host}:${ep.port}`;
 }
 
+// 回环地址是底线：Antigravity 的 UI 和 OAuth 回调都在本地，走代理会白屏。
+// 宿主已经放行的目的地（局域网、WireGuard 对端、内部域名）同样保留——否则
+// 它们会被交给代理然后失败。AGY_NO_PROXY 为单次运行提供覆盖。回环条目
+// 始终合并进来，宿主列表漏掉它们也不会把 UI 一起拖垮。
+const LOOPBACK_NO_PROXY = ['localhost', '127.0.0.1', '::1'].join(',');
+const NO_PROXY_VALUE = Array.from(new Set(
+  [LOOPBACK_NO_PROXY, process.env.AGY_NO_PROXY || process.env.NO_PROXY || '']
+    .join(',').split(',').map(s => s.trim()).filter(Boolean),
+)).join(',');
+
 function buildEnv(ep) {
   const http = urlFor(ep, 'http');
   const socks = urlFor(ep, 'socks5');
@@ -95,8 +105,8 @@ function buildEnv(ep) {
     HTTP_PROXY: http, HTTPS_PROXY: http,
     http_proxy: http, https_proxy: http,
     ALL_PROXY: socks, all_proxy: socks,
-    NO_PROXY: 'localhost,127.0.0.1,::1',
-    no_proxy: 'localhost,127.0.0.1,::1',
+    NO_PROXY: NO_PROXY_VALUE,
+    no_proxy: NO_PROXY_VALUE,
   };
 }
 
@@ -111,19 +121,19 @@ function buildProxyCommands(ep) {
 
   // 1. Unix 通用 shell (bash/zsh) export 命令
   const shellExport = ep
-    ? `export HTTP_PROXY="${http}" && export HTTPS_PROXY="${http}" && export ALL_PROXY="${socks}" && export NO_PROXY="localhost,127.0.0.1,::1"`
+    ? `export HTTP_PROXY="${http}" && export HTTPS_PROXY="${http}" && export ALL_PROXY="${socks}" && export NO_PROXY="${NO_PROXY_VALUE}"`
     : '';
   const shellUnset = 'unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy';
 
   // 2. Windows PowerShell 命令
   const powershell = ep
-    ? `$env:HTTP_PROXY="${http}"; $env:HTTPS_PROXY="${http}"; $env:ALL_PROXY="${socks}"; $env:NO_PROXY="localhost,127.0.0.1,::1"`
+    ? `$env:HTTP_PROXY="${http}"; $env:HTTPS_PROXY="${http}"; $env:ALL_PROXY="${socks}"; $env:NO_PROXY="${NO_PROXY_VALUE}"`
     : '';
   const powershellUnset = 'Remove-Item env:HTTP_PROXY, env:HTTPS_PROXY, env:ALL_PROXY, env:NO_PROXY -ErrorAction SilentlyContinue';
 
   // 3. Windows CMD 命令
   const cmd = ep
-    ? `set "HTTP_PROXY=${http}" && set "HTTPS_PROXY=${http}" && set "ALL_PROXY=${socks}" && set "NO_PROXY=localhost,127.0.0.1,::1"`
+    ? `set "HTTP_PROXY=${http}" && set "HTTPS_PROXY=${http}" && set "ALL_PROXY=${socks}" && set "NO_PROXY=${NO_PROXY_VALUE}"`
     : '';
   const cmdUnset = 'set "HTTP_PROXY=" && set "HTTPS_PROXY=" && set "ALL_PROXY=" && set "NO_PROXY="';
 
@@ -296,12 +306,56 @@ function raiseWindow(pid, appName, onResult) {
   }
 }
 
-async function launch(ep, targetPath, onRaise, onSpawn) {
+// 针对用户自定义参数串的 shell 式拆分：空白分隔开关，"…"/'…' 分组让空格
+// 留在同一个参数里。spawn() 收到的是原始 argv 数组，这里不做二次引号处理，
+// 未闭合的引号只会一路吞到串尾。
+function parseExtraArgs(str) {
+  const out = [];
+  const s = String(str || '');
+  let cur = '';
+  let quote = null;
+  let has = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === '\'') {
+      quote = ch;
+      has = true;
+    } else if (/\s/.test(ch)) {
+      if (has) { out.push(cur); cur = ''; has = false; }
+    } else {
+      cur += ch;
+      has = true;
+    }
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+// 交给桌面客户端的完整 argv，按启动顺序：代理开关在前，CDP 调试开关其次，
+// 用户追加的最后（Chromium 对重复开关以后写为准，追加让用户可以有意覆盖
+// 上面任何一项）。
+function buildLaunchArgs(ep, { cdpDebug = false, extraArgs = '' } = {}) {
+  const args = [];
+  if (ep) {
+    args.push(
+      `--proxy-server=http://${ep.host}:${ep.port}`,
+      '--proxy-bypass-list=localhost;127.0.0.1;[::1]',
+    );
+  }
+  // 端口 0 = 临时端口：Chromium 自选空闲端口并写入
+  // <user-data-dir>\DevToolsActivePort，agy-capsule 等 CDP 客户端读它连接。
+  // 只绑定回环。
+  if (cdpDebug) args.push('--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1');
+  args.push(...parseExtraArgs(extraArgs));
+  return args;
+}
+
+async function launch(ep, targetPath, opts, onRaise, onSpawn) {
   const env = { ...process.env, ...buildEnv(ep) };
-  const args = [
-    `--proxy-server=http://${ep.host}:${ep.port}`,
-    '--proxy-bypass-list=localhost;127.0.0.1;[::1]',
-  ];
+  const args = buildLaunchArgs(ep, opts);
   const child = spawn(targetPath, args, {
     env,
     cwd: path.dirname(targetPath),
@@ -322,19 +376,23 @@ async function launch(ep, targetPath, onRaise, onSpawn) {
   // spawn() reports ENOENT etc. on the next tick, so read it after a short
   // settle instead of claiming success before the event can land.
   await new Promise(r => setTimeout(r, 400));
-  if (spawnError) return { pid: child.pid, spawnError };
+  if (spawnError) return { pid: child.pid, spawnError, args };
   // 一秒内就退出的客户端从未画过窗口。实践中这是 Electron 的单实例锁——
   // 另一份副本仍持有 profile，新副本转发 argv 后 exit 0。要如实上报，
   // 否则用户面对绿色 UI 却等不来窗口。
   await new Promise(r => setTimeout(r, 900));
-  if (exitInfo) return { pid: child.pid, spawnError: null, earlyExit: exitInfo };
+  if (exitInfo) return { pid: child.pid, spawnError: null, earlyExit: exitInfo, args };
   const appName = path.basename(path.dirname(path.dirname(targetPath)), '.app');
   raiseWindow(child.pid, appName, msg => { if (onRaise) onRaise(msg); });
-  return { pid: child.pid, spawnError: null };
+  return { pid: child.pid, spawnError: null, args };
 }
 
+// 「未设置的 workDir 落到哪里」的唯一定义，终端打开与上报给渲染层共用，
+// CH04 才能说清「默认」到底是什么。
+const defaultWorkDir = () => process.env.USERPROFILE || process.env.HOME || process.cwd();
+
 function openTerminal({ type = 'powershell', workDir, ep, runCommand }) {
-  const validDir = workDir && fs.existsSync(workDir) ? workDir : (process.env.USERPROFILE || process.env.HOME || process.cwd());
+  const validDir = workDir && fs.existsSync(workDir) ? workDir : defaultWorkDir();
   const env = { ...process.env, ...(ep ? buildEnv(ep) : {}) };
 
   // 目录名允许含引号（如 D:\John's work）：不经转义直接拼进 shell 字符串
@@ -355,7 +413,7 @@ function openTerminal({ type = 'powershell', workDir, ep, runCommand }) {
       const socks = ep ? urlFor(ep, 'socks5') : '';
       const runTail = runCommand ? ` && "${cmdRun}"` : '';
       const cmdScript = ep
-        ? `cd /d "${cmdDir}" && set "HTTP_PROXY=${http}" && set "HTTPS_PROXY=${http}" && set "ALL_PROXY=${socks}" && set "NO_PROXY=localhost,127.0.0.1,::1" && echo [AGY] Proxy environment set -> ${http}${runTail}`
+        ? `cd /d "${cmdDir}" && set "HTTP_PROXY=${http}" && set "HTTPS_PROXY=${http}" && set "ALL_PROXY=${socks}" && set "NO_PROXY=${NO_PROXY_VALUE}" && echo [AGY] Proxy environment set -> ${http}${runTail}`
         : `cd /d "${cmdDir}" && echo [AGY] Terminal ready${runTail}`;
       const child = spawn('cmd.exe', ['/c', 'start', '""', 'cmd.exe', '/K', cmdScript], {
         cwd: validDir,
@@ -372,7 +430,7 @@ function openTerminal({ type = 'powershell', workDir, ep, runCommand }) {
       const socks = ep ? urlFor(ep, 'socks5') : '';
       const runTail = runCommand ? `; & '${psRun}'` : '';
       const psScript = ep
-        ? `Set-Location -LiteralPath '${psDir}'; $env:HTTP_PROXY='${http}'; $env:HTTPS_PROXY='${http}'; $env:ALL_PROXY='${socks}'; $env:NO_PROXY='localhost,127.0.0.1,::1'; Write-Host '[AGY] Proxy environment set -> ${http}' -ForegroundColor Cyan${runTail}`
+        ? `Set-Location -LiteralPath '${psDir}'; $env:HTTP_PROXY='${http}'; $env:HTTPS_PROXY='${http}'; $env:ALL_PROXY='${socks}'; $env:NO_PROXY='${NO_PROXY_VALUE}'; Write-Host '[AGY] Proxy environment set -> ${http}' -ForegroundColor Cyan${runTail}`
         : `Set-Location -LiteralPath '${psDir}'; Write-Host '[AGY] Terminal ready' -ForegroundColor Yellow${runTail}`;
       const child = spawn('cmd.exe', ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', psScript], {
         cwd: validDir,
@@ -390,7 +448,7 @@ function openTerminal({ type = 'powershell', workDir, ep, runCommand }) {
     const http = ep ? urlFor(ep, 'http') : '';
     const socks = ep ? urlFor(ep, 'socks5') : '';
     const envExports = ep
-      ? `export HTTP_PROXY="${http}" && export HTTPS_PROXY="${http}" && export ALL_PROXY="${socks}" && export NO_PROXY="localhost,127.0.0.1,::1" && `
+      ? `export HTTP_PROXY="${http}" && export HTTPS_PROXY="${http}" && export ALL_PROXY="${socks}" && export NO_PROXY="${NO_PROXY_VALUE}" && `
       : '';
     const macRun = shRun.replace(/"/g, '\\"');
     const runTail = runCommand ? ` && '${macRun}'` : '';
@@ -434,4 +492,6 @@ function launchCli(ep, cliPath, { type, workDir } = {}) {
 module.exports = {
   listProcesses, pickRunning, pickCliSessions, processStartEpoch,
   killInstances, buildEnv, buildProxyCommands, openTerminal, launchCli, launch, urlFor, redact, raiseWindow,
+  parseExtraArgs, buildLaunchArgs, defaultWorkDir,
+  NO_PROXY_VALUE,
 };

@@ -44,6 +44,11 @@
       pings: [],
       diagnosing: false,
       ipMasked: localStorage.getItem('agy.ipMasked') !== 'false',
+      noProxy: null,
+      workDir: null,
+      defaultWorkDir: null,
+      askWorkDir: false,
+      launchArgs: [],
       probing: false,
       logs: [],
     };
@@ -150,6 +155,22 @@
                 <button type="button" class="btn-sm" id="aglBtnKill" style="display:none; color:var(--red); border-color:var(--red);">${t('kill')}</button>
               </div>
             </article>
+
+            <article class="channel glass" id="aglCh04" data-state="idle">
+              <div class="ch-id"><b>CH04</b><span>${t('role.ch04')}</span></div>
+              <i class="lamp" aria-hidden="true"></i>
+              <div class="ch-body">
+                <div class="ch-value mono" id="aglCh04Value">—</div>
+                <div class="ch-meta mono" id="aglCh04Meta"></div>
+              </div>
+              <div class="ch-acts">
+                <span class="pf-toggle" id="aglAskDirToggle" role="switch" aria-checked="false" title="${t('ch04.askTip')}">
+                  <i aria-hidden="true"></i><b>${t('ch04.ask')}</b>
+                </span>
+                <button type="button" class="btn-sm" id="aglBtnChooseDir">${t('chooseDir')}</button>
+                <button type="button" class="btn-sm" id="aglBtnClearWorkDir" style="display:none">${t('resetDir')}</button>
+              </div>
+            </article>
           </main>
 
           <!-- 环境变量预览与快捷命令 -->
@@ -160,6 +181,20 @@
             </div>
             <div class="env-grid" id="aglEnvGrid"></div>
             <p class="env-note">${t('envNote')}</p>
+            <div class="args-block">
+              <div class="args-head">
+                <div class="etiquette">LAUNCH ARGS<span class="cn">／ ${t('g.args')}</span></div>
+                <span class="pf-toggle" id="aglCdpToggle" role="switch" aria-checked="false" title="${t('args.cdpTip')}">
+                  <i aria-hidden="true"></i><b>${t('args.cdp')}</b>
+                </span>
+              </div>
+              <input class="mono" id="aglArgsInput" type="text" placeholder="${t('args.placeholder')}" spellcheck="false">
+              <div class="args-preview-row">
+                <span class="args-preview-label">${t('args.preview')}</span>
+                <span class="args-preview mono" id="aglArgsPreview">—</span>
+              </div>
+              <p class="env-note">${t('args.onlyDesktop')}</p>
+            </div>
           </section>
 
           <!-- 一键启动条 -->
@@ -223,6 +258,17 @@
     const ch03Value = el.querySelector('#aglCh03Value');
     const ch03Meta = el.querySelector('#aglCh03Meta');
     const btnKill = el.querySelector('#aglBtnKill');
+
+    const ch04 = el.querySelector('#aglCh04');
+    const ch04Value = el.querySelector('#aglCh04Value');
+    const ch04Meta = el.querySelector('#aglCh04Meta');
+    const askDirToggle = el.querySelector('#aglAskDirToggle');
+    const btnChooseDir = el.querySelector('#aglBtnChooseDir');
+    const btnClearWorkDir = el.querySelector('#aglBtnClearWorkDir');
+
+    const cdpToggle = el.querySelector('#aglCdpToggle');
+    const argsInput = el.querySelector('#aglArgsInput');
+    const argsPreview = el.querySelector('#aglArgsPreview');
 
     const copyBar = el.querySelector('#aglCopyBar');
     const envGrid = el.querySelector('#aglEnvGrid');
@@ -481,10 +527,11 @@
       const b = state.best;
       const http = b && `http://${b.host}:${b.port}`;
       const socks = b && `socks5://${b.host}:${b.port}`;
+      const noProxy = state.noProxy || 'localhost,127.0.0.1,::1';
       const rows = [
         ['HTTPS_PROXY', http], ['HTTP_PROXY', http], ['ALL_PROXY', socks],
         ['https_proxy', http], ['http_proxy', http], ['all_proxy', socks],
-        ['NO_PROXY', 'localhost,127.0.0.1,::1'], ['no_proxy', 'localhost,127.0.0.1,::1'],
+        ['NO_PROXY', noProxy], ['no_proxy', noProxy],
       ];
       envGrid.replaceChildren(...rows.map(([k, v]) => {
         const cell = document.createElement('div');
@@ -498,6 +545,25 @@
         cell.append(key, val);
         return cell;
       }));
+    }
+
+    function renderWorkDir() {
+      if (state.workDir) {
+        setState(ch04, 'live');
+        ch04Value.textContent = state.workDir;
+        ch04Meta.textContent = t('ch04.setMeta', { default: state.defaultWorkDir || '' });
+        btnClearWorkDir.style.display = '';
+      } else {
+        setState(ch04, 'live');
+        ch04Value.textContent = t('ch04.default', { default: state.defaultWorkDir || '' });
+        ch04Meta.textContent = t('ch04.defaultMeta');
+        btnClearWorkDir.style.display = 'none';
+      }
+      askDirToggle.setAttribute('aria-checked', String(state.askWorkDir));
+    }
+
+    function renderLaunchArgs() {
+      argsPreview.textContent = state.launchArgs.length ? state.launchArgs.join(' ') : '—';
     }
 
     async function copyCmdText(text, btn, typeName) {
@@ -576,6 +642,8 @@
       syncTargetSeg();
       renderBar();
       renderEnv();
+      renderWorkDir();
+      renderLaunchArgs();
       renderAdaptiveButtons();
       repaintLogs();
     }
@@ -649,6 +717,14 @@
       // 再读 cur()。
       const kind = state.tab;
       const prof = state.profiles[kind];
+      // 启动时选择目录：选择框在启动条离开当前阶段之前弹出，取消则一切
+      // 保持原样。选择结果由主进程持久化，无论取消与否都会成为记住的默认。
+      if (kind === 'cli' && state.askWorkDir) {
+        const dir = await ctx.call('choose-work-dir');
+        if (!dir) { pushLog('sys', 'log.workDirCancel'); return; }
+        state.workDir = dir;
+        renderWorkDir();
+      }
       prof.bar = { phase: 'launching', params: { target: `:${state.best.port} ${state.best.kind}` } };
       renderBar(); renderRunning();
 
@@ -730,6 +806,48 @@
       await refreshStatus();
     };
 
+    btnChooseDir.onclick = async () => {
+      const dir = await ctx.call('choose-work-dir');
+      if (dir) { state.workDir = dir; renderWorkDir(); }
+    };
+
+    btnClearWorkDir.onclick = async () => {
+      state.workDir = await ctx.call('clear-work-dir');
+      renderWorkDir();
+    };
+
+    askDirToggle.onclick = async e => {
+      e.stopPropagation();
+      const next = askDirToggle.getAttribute('aria-checked') !== 'true';
+      askDirToggle.setAttribute('aria-checked', String(next));
+      try {
+        const v = await ctx.call('set-ask-work-dir', { on: next });
+        if (typeof v === 'boolean') askDirToggle.setAttribute('aria-checked', String(v));
+      } catch { /* 保留乐观状态 */ }
+    };
+
+    cdpToggle.onclick = async e => {
+      e.stopPropagation();
+      const next = cdpToggle.getAttribute('aria-checked') !== 'true';
+      cdpToggle.setAttribute('aria-checked', String(next));
+      try {
+        const preview = await ctx.call('set-launch-args', { cdpDebug: next });
+        if (Array.isArray(preview)) { state.launchArgs = preview; renderLaunchArgs(); }
+      } catch { /* 保留乐观状态 */ }
+    };
+
+    let argsSaveTimer = null;
+    argsInput.addEventListener('input', () => {
+      // 输入停顿后再保存，避免每个按键一趟 IPC；预览由主进程返回后刷新。
+      clearTimeout(argsSaveTimer);
+      argsSaveTimer = setTimeout(async () => {
+        try {
+          const preview = await ctx.call('set-launch-args', { extraArgs: argsInput.value.trim() });
+          if (Array.isArray(preview)) { state.launchArgs = preview; renderLaunchArgs(); }
+        } catch { /* 保存失败不打断输入 */ }
+      }, 500);
+    });
+
     targetSeg.onclick = e => {
       // 通道头部的页签：切换 profile 绝不能触发启动。
       const b = e.target.closest('[data-target]');
@@ -805,6 +923,12 @@
         preflightToggle.setAttribute('aria-checked', String(
           !(bootInfo.config && bootInfo.config.preflight === false)));
         state.profiles.cli.target = bootInfo.cliTarget || null;
+        state.workDir = (bootInfo.config && bootInfo.config.workDir) || null;
+        state.defaultWorkDir = bootInfo.defaultWorkDir || null;
+        state.askWorkDir = !!(bootInfo.config && bootInfo.config.askWorkDir);
+        state.launchArgs = Array.isArray(bootInfo.launchArgs) ? bootInfo.launchArgs : [];
+        if (bootInfo.config && bootInfo.config.extraArgs) argsInput.value = bootInfo.config.extraArgs;
+        cdpToggle.setAttribute('aria-checked', String(!!(bootInfo.config && bootInfo.config.cdpDebug)));
       }
       // 总是打开在桌面客户端页签；页签是每次会话的选择。
       syncTargetSeg();

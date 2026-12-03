@@ -26,6 +26,9 @@ module.exports = {
         preflight: d.preflight !== false,
         cliPath: d.cliPath || null,
         launchedDesktop: d.launchedDesktop || null,
+        cdpDebug: !!d.cdpDebug,
+        extraArgs: String(d.extraArgs || ''),
+        askWorkDir: !!d.askWorkDir,
       };
     };
 
@@ -105,6 +108,15 @@ module.exports = {
       return saved ? detect.packCli(saved, 'saved') : detect.detectCli();
     }
 
+    // 下一次桌面启动会传什么，供渲染层只读预览。优先用已验证的 best 端点；
+    // 还没扫描时直接解析保存的代理 URL——它给出的 host:port 与开关需要的一致，
+    // 不必碰网络。
+    function previewLaunchArgs() {
+      const cfg = getData();
+      const ep = lastBestProxy || (cfg.proxyUrl ? proxy.parseProxyUrl(cfg.proxyUrl) : null);
+      return launch.buildLaunchArgs(ep, { cdpDebug: cfg.cdpDebug, extraArgs: cfg.extraArgs });
+    }
+
     // 更早一次运行留下的桌面客户端记录：启动时间核对过才可信，
     // 该核对由 launchedPidAmong 在首次见到时完成。
     const savedRec = getData().launchedDesktop;
@@ -134,6 +146,7 @@ module.exports = {
       out.proxyBest = best.best;
       lastBestProxy = best.best;
       out.results = best.results;
+      out.noProxy = launch.NO_PROXY_VALUE;
       log(best.best ? 'ok' : 'err', best.best ? 'log.proxyOk' : 'log.proxyNone',
         best.best && {
           ep: launch.redact(best.best), kind: best.best.kind,
@@ -219,7 +232,10 @@ module.exports = {
         return { ok: true, cli: true, sessions, own, endpoint: launch.redact(best), kind: best.kind };
       }
 
-      const res = await launch.launch(best, target.path,
+      const res = await launch.launch(best, target.path, {
+        cdpDebug: cfg.cdpDebug,
+        extraArgs: cfg.extraArgs,
+      },
         msg => log('sys', 'log.raised', { msg }),
         pid => { launchedDesktop = { pid, at: Date.now(), bootAt: bootTime(), verified: true }; });
       if (res.spawnError) {
@@ -235,6 +251,7 @@ module.exports = {
         return { ok: false, errKey: 'err.earlyExit', earlyExit: res.earlyExit, running };
       }
       log('ok', 'log.launched', { pid: res.pid, ep: launch.redact(best) });
+      if (res.args && res.args.length) log('sys', 'log.args', { args: res.args.join(' ') });
       // 跨重启保留：之后重新打开的工具仍知道这个客户端是被代理启动的，
       // 不会把它当作残留实例提供终止。
       const { pid, at, bootAt } = launchedDesktop;
@@ -273,6 +290,9 @@ module.exports = {
       config: getData(),
       target: resolveTarget(),
       cliTarget: resolveCliTarget(),
+      launchArgs: previewLaunchArgs(),
+      // 未设置的 CH04 回落到哪个目录，卡片才能说清「默认」是什么。
+      defaultWorkDir: launch.defaultWorkDir(),
       lastBestProxy,
     }));
 
@@ -391,6 +411,33 @@ module.exports = {
       setData({ preflight: on });
       log('ok', on ? 'log.preflightOn' : 'log.preflightOff');
       return getData().preflight;
+    });
+
+    // 桌面启动参数设置的部分补丁；任一字段缺省即只改另一个。返回刷新后的
+    // 预览，渲染层永远不必自己推导 argv。
+    ctx.ipc.handle('set-launch-args', (patch) => {
+      const cur = getData();
+      const next = {
+        cdpDebug: (patch && patch.cdpDebug === undefined) ? !!cur.cdpDebug : !!(patch && patch.cdpDebug),
+        extraArgs: (patch && patch.extraArgs === undefined) ? String(cur.extraArgs || '') : String((patch && patch.extraArgs) || ''),
+      };
+      setData(next);
+      log('ok', next.cdpDebug ? 'log.cdpOn' : 'log.cdpOff');
+      if (patch && patch.extraArgs !== undefined) log('ok', 'log.argsSaved');
+      return previewLaunchArgs();
+    });
+
+    ctx.ipc.handle('clear-work-dir', () => {
+      setData({ workDir: null });
+      log('ok', 'log.workDirCleared', { path: launch.defaultWorkDir() });
+      return null;
+    });
+
+    ctx.ipc.handle('set-ask-work-dir', (_args) => {
+      const on = !!(_args && _args.on);
+      setData({ askWorkDir: on });
+      log('ok', on ? 'log.askDirOn' : 'log.askDirOff');
+      return getData().askWorkDir;
     });
 
     ctx.ipc.handle('open-external', (_args) => {
